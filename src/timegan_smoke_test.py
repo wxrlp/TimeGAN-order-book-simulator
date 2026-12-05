@@ -35,11 +35,11 @@ class SequenceNetwork(nn.Module):
 class TimeGAN(nn.Module):
     """Holds the five networks used during training and sampling"""
 
-    def __init__(self):
+    def __init__(self, feature_count: int = FEATURES):
         super().__init__()
-        self.encoder = SequenceNetwork(FEATURES, 8)
-        self.recovery = SequenceNetwork(8, FEATURES)
-        self.generator = SequenceNetwork(FEATURES, 8)
+        self.encoder = SequenceNetwork(feature_count, 8)
+        self.recovery = SequenceNetwork(8, feature_count)
+        self.generator = SequenceNetwork(feature_count, 8)
         self.supervisor = SequenceNetwork(8, 8)
         self.discriminator = SequenceNetwork(8, 1, bounded=False)
 
