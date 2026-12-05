@@ -37,14 +37,19 @@ class TimeGAN(nn.Module):
 
     def __init__(self, feature_count: int = FEATURES):
         super().__init__()
-        self.encoder = SequenceNetwork(feature_count, 8)
-        self.recovery = SequenceNetwork(8, feature_count)
-        self.generator = SequenceNetwork(feature_count, 8)
-        self.supervisor = SequenceNetwork(8, 8)
-        self.discriminator = SequenceNetwork(8, 1, bounded=False)
+        self.encoder = SequenceNetwork(feature_count, 8) # Compresses 42 book features into 8 latent values
+        self.recovery = SequenceNetwork(8, feature_count) # Reconstructs those values back into 42 features
+        self.generator = SequenceNetwork(feature_count, 8) # Turns random noise into a sequence of candidate latent states
+        self.supervisor = SequenceNetwork(8, 8) # Learns how the latent representation at one second predicts the next
+        self.discriminator = SequenceNetwork(8, 1, bounded=False) # Scores whether a latent state looks real or generated, based on what it's already seen
 
     def generate(self, noise: Tensor) -> Tensor:
         return self.recovery(self.supervisor(self.generator(noise)))
+    # Generator takes a squence of random numbers and turns them into latent states.
+    # For a one six-second window, the generator takes 42 random numbers per second and outputs 8 latent values per second
+    # The supervisor takes that generated sequence, and transforms it into another sequence of 8 latent values per second
+    # Its output at one second is compared with the REAL latent state at the NEXT second
+    # The recovery takes the supervisor's sequence and turns it back into 42 book features per second
 
 
 def synthetic_windows() -> Tensor:
