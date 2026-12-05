@@ -7,6 +7,7 @@ from time import perf_counter
 import torch
 from torch.nn import functional as F
 
+from lobster_evaluation import print_comparison
 from lobster_features import FEATURE_COUNT
 from lobster_reader import read_snapshots
 from lobster_sampling import Snapshot, sample_session
@@ -72,6 +73,8 @@ def run_pilot(args: argparse.Namespace) -> None:
     print(f"Valid generated snapshots: {total - invalid}/{total}")
     for reason, count in audit.items():
         print(f"  {reason}: {count}")
+
+    print_comparison(training_windows, validation_windows, generated, anchor_price=anchor, seed=args.seed)
 
 
 def main() -> None:
