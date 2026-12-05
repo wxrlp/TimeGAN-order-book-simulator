@@ -5,7 +5,7 @@ from collections import Counter
 import torch
 from torch import Tensor
 
-from book_validation_example import book_problems
+from book_validation_example import Book, book_problems
 from lobster_features import FEATURE_COUNT, decode_book
 from lobster_sampling import Snapshot
 from lobster_windows import FeatureScaler, make_book_windows
@@ -26,27 +26,31 @@ def generate_features(
         return scaler.inverse_transform(model.generate(noise))
 
 
+def check_feature_row(row: Tensor, *, anchor_price: int) -> tuple[Book | None, list[str]]:
+    """Decodes a row and reports any book rules it breaks."""
+    if not torch.isfinite(row).all():
+        return None, ["Nonfinite features"]
+
+    # A level count like 2.4 becomes 2. Keep the decoded prices as they are for the audit.
+    integers = tuple(round(value) for value in row.tolist())
+    try:
+        book = decode_book(integers, anchor_price=anchor_price)
+    except ValueError as error:
+        return None, [str(error)]
+
+    problems = book_problems(book)
+    if any(price <= 0 for side in book.values() for price, _ in side):
+        problems.append("Every price must be positive")
+    return book, problems
+
+
 def audit_generated(features: Tensor, *, anchor_price: int) -> Counter[str]:
     """Counts invalid rows and the rules they break after rounding to integers."""
     counts: Counter[str] = Counter()
 
     for row in features.reshape(-1, FEATURE_COUNT):
         counts["total"] += 1
-        if not torch.isfinite(row).all():
-            problems = ["Nonfinite features"]
-        else:
-            # A level count like 2.4 becomes 2. We keep the decoded prices as they are
-            # so we can see if generation broke any of the book rules.
-            integers = tuple(round(value) for value in row.tolist())
-            try:
-                book = decode_book(integers, anchor_price=anchor_price)
-            except ValueError as error:
-                problems = [str(error)]
-            else:
-                problems = book_problems(book)
-                if any(price <= 0 for side in book.values() for price, _ in side):
-                    problems.append("Every price must be positive")
-
+        _, problems = check_feature_row(row, anchor_price=anchor_price)
         if problems:
             counts["invalid"] += 1
             counts.update(problems)
