@@ -57,8 +57,6 @@ python3.11 -m venv .venv
 
 ## Limitations
 
-The results cover one held-out interval from one trading day. The windows overlap, so they share observations. Sampling once per second also discards changes within each second. The simulator models visible prices and quantities. Queue position, trade execution, and market impact fall outside that scope. For this experiment, block resampling was the stronger baseline for reproducing market movement, and the TimeGAN results do not support using it to evaluate trading strategies.
+The results cover one held-out interval from one trading day. The windows overlap, so they may share observations. Sampling once per second also discards changes within each second. The simulator models visible prices and quantities, while factors like queue position, trade execution, and market impact fall outside this scope. For this experiment, block resampling was the stronger baseline for reproducing market movement, and the TimeGAN results do not support using it to evaluate trading strategies.
 
-## AI assistance
 
-OpenAI Codex assisted with implementation, debugging, running experiments, and drafting documentation. Verification included hand-calculated synthetic fixtures for resampling, encoding, and evaluation metrics, as well as checkpoint reload checks and inspection of held-out depth heatmaps.
