@@ -4,7 +4,9 @@ Based on Yoon, Jarrett and van der Schaar (2019), Time-series Generative
 Adversarial Networks. Uses fixed-length synthetic windows for the smoke test.
 """
 
+from collections.abc import Callable
 from itertools import chain
+from math import isfinite
 
 import torch
 from torch import Tensor, nn
@@ -108,33 +110,73 @@ def adversarial_loss(logits: Tensor, *, real: bool) -> Tensor:
     return F.binary_cross_entropy_with_logits(logits, labels)
 
 
-def train_smoke(model: TimeGAN, windows: Tensor) -> None:
-    """Runs a few updates in each training stage so we can check the handoffs"""
+def train_timegan(
+    model: TimeGAN,
+    windows: Tensor,
+    *,
+    reconstruction_steps: int = 8,
+    supervisor_steps: int = 4,
+    joint_steps: int = 4,
+    joint_learning_rate: float = 0.01,
+    batch_size: int | None = None,
+    batch_seed: int = 42,
+    freeze_autoencoder: bool = False,
+    generator_penalty: Callable[[Tensor, Tensor], Tensor] | None = None,
+    on_checkpoint: Callable[[str, int], None] | None = None,
+) -> tuple[float, float]:
+    """Runs the three training stages with the requested update counts."""
+    if min(reconstruction_steps, supervisor_steps, joint_steps) < 1:
+        raise ValueError("Each training stage needs at least one update")
+    if not isfinite(joint_learning_rate) or joint_learning_rate <= 0:
+        raise ValueError("Joint learning rate must be finite and positive")
+    if batch_size is not None and batch_size < 2:
+        raise ValueError("A minibatch needs at least two windows")
+    batch_rng = torch.Generator(device=windows.device).manual_seed(batch_seed)
+
+    def draw_batch(data: Tensor) -> Tensor:
+        if batch_size is None or batch_size >= len(data):
+            return data
+        # Shuffle window indices so the seconds within each window stay in order.
+        indices = torch.randperm(len(data), device=data.device, generator=batch_rng)
+        return data[indices[:batch_size]]
+
     embed = torch.optim.Adam(chain(model.encoder.parameters(), model.recovery.parameters()), lr=0.01)
     supervise = torch.optim.Adam(model.supervisor.parameters(), lr=0.01)
     generate = torch.optim.Adam(
-        chain(model.generator.parameters(), model.supervisor.parameters()), lr=0.01
+        chain(model.generator.parameters(), model.supervisor.parameters()), lr=joint_learning_rate
     )
-    discriminate = torch.optim.Adam(model.discriminator.parameters(), lr=0.01)
+    discriminate = torch.optim.Adam(model.discriminator.parameters(), lr=joint_learning_rate)
 
+    if on_checkpoint is not None:
+        on_checkpoint("initial", 0)
     with torch.no_grad():
         before = F.mse_loss(model.recovery(model.encoder(windows)), windows).item()
-    for _ in range(8):
-        update(F.mse_loss(model.recovery(model.encoder(windows)), windows), embed)
+    for _ in range(reconstruction_steps):
+        batch = draw_batch(windows)
+        update(F.mse_loss(model.recovery(model.encoder(batch)), batch), embed)
     with torch.no_grad():
         after = F.mse_loss(model.recovery(model.encoder(windows)), windows).item()
-    assert after < before, (before, after)
+    if on_checkpoint is not None:
+        on_checkpoint("reconstruction", reconstruction_steps)
 
     # The encoder supplies the targets while we teach the supervisor what comes next
     with torch.no_grad():
         latent = model.encoder(windows)
-    for _ in range(4):
-        supervised = update(temporal_loss(model, latent), supervise)
+    for _ in range(supervisor_steps):
+        supervised = update(temporal_loss(model, draw_batch(latent)), supervise)
+    if on_checkpoint is not None:
+        on_checkpoint("supervisor", supervisor_steps)
 
-    for _ in range(4):
+    # Keep the pretrained weights and Adam history. Only the joint step size changes.
+    for group in embed.param_groups:
+        group["lr"] = joint_learning_rate
+
+    joint_checkpoints = {1, 10, 25, 50, joint_steps}
+    for step in range(1, joint_steps + 1):
+        batch = draw_batch(windows)
         with torch.no_grad():
-            latent = model.encoder(windows)
-            raw_fake = model.generator(torch.rand_like(windows))
+            latent = model.encoder(batch)
+            raw_fake = model.generator(torch.rand_like(batch))
             fake = model.supervisor(raw_fake)
         discriminator_loss = (
             adversarial_loss(model.discriminator(latent), real=True)
@@ -146,31 +188,46 @@ def train_smoke(model: TimeGAN, windows: Tensor) -> None:
         # Gradients pass through the judge and decoder to the generator in this step
         model.discriminator.requires_grad_(False)
         model.recovery.requires_grad_(False)
-        raw_fake = model.generator(torch.rand_like(windows))
+        raw_fake = model.generator(torch.rand_like(batch))
         fake = model.supervisor(raw_fake)
         recovered = model.recovery(fake)
-        mean_gap = (windows.mean(dim=0) - recovered.mean(dim=0)).abs().mean()
-        std_gap = (windows.std(dim=0) - recovered.std(dim=0)).abs().mean()
+        mean_gap = (batch.mean(dim=0) - recovered.mean(dim=0)).abs().mean()
+        std_gap = (batch.std(dim=0) - recovered.std(dim=0)).abs().mean()
         generator_loss = (
             adversarial_loss(model.discriminator(fake), real=True)
             + adversarial_loss(model.discriminator(raw_fake), real=True)
             + 10 * temporal_loss(model, latent)
             + 10 * (mean_gap + std_gap)
         )
+        if generator_penalty is not None:
+            penalty = generator_penalty(recovered, batch)
+            generator_loss = generator_loss + penalty
         g_loss = update(generator_loss, generate)
         model.discriminator.requires_grad_(True)
         model.recovery.requires_grad_(True)
 
-        # The encoder and recovery still get updates during joint training
-        model.supervisor.requires_grad_(False)
-        latent = model.encoder(windows)
-        reconstruction = F.mse_loss(model.recovery(latent), windows)
-        update(reconstruction + 0.1 * temporal_loss(model, latent), embed)
-        model.supervisor.requires_grad_(True)
+        if not freeze_autoencoder:
+            # Skipping this update keeps the encoder and recovery at their pretrained weights.
+            model.supervisor.requires_grad_(False)
+            latent = model.encoder(batch)
+            reconstruction = F.mse_loss(model.recovery(latent), batch)
+            update(reconstruction + 0.1 * temporal_loss(model, latent), embed)
+            model.supervisor.requires_grad_(True)
+        if on_checkpoint is not None and step in joint_checkpoints:
+            on_checkpoint("joint", step)
 
     print(f"Reconstruction MSE: {before:.6f} -> {after:.6f}")
     print(f"Supervisor loss: {supervised:.6f}")
     print(f"Joint losses: generator {g_loss:.6f}, discriminator {d_loss:.6f}")
+    if generator_penalty is not None:
+        print(f"Final weighted generator penalty: {penalty.item():.6f}")
+    return before, after
+
+
+def train_smoke(model: TimeGAN, windows: Tensor) -> None:
+    """Checks that a few training updates improve reconstruction on the fixture."""
+    before, after = train_timegan(model, windows)
+    assert after < before, (before, after)
 
 
 def main() -> None:

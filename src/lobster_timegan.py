@@ -1,6 +1,7 @@
 """Connects Level 10 window features to the TimeGAN training smoke test."""
 
 from collections import Counter
+from collections.abc import Callable
 
 import torch
 from torch import Tensor
@@ -12,17 +13,40 @@ from lobster_windows import FeatureScaler, make_book_windows
 from timegan_smoke_test import TimeGAN, train_smoke
 
 
+def make_mid_move_loss(
+    training: Tensor, scaler: FeatureScaler, *, weight: float
+) -> Callable[[Tensor, Tensor], Tensor]:
+    """Compares the distribution of signed one-second midpoint changes."""
+    def sorted_moves(windows: Tensor) -> Tensor:
+        # The training minima cancel when taking differences between adjacent seconds.
+        bid_change = windows[..., 0].diff(dim=1) * scaler.scale[0]
+        spread_change = windows[..., 1].diff(dim=1) * scaler.scale[1]
+        return (bid_change + spread_change / 2).flatten().sort().values
+
+    scale = sorted_moves(training).detach().square().mean().sqrt().clamp_min(1)
+
+    def loss(generated: Tensor, batch: Tensor) -> Tensor:
+        # Sorting compares like-sized moves without pairing unrelated training and generated paths.
+        reference = sorted_moves(batch).detach()
+        return weight * (sorted_moves(generated) - reference).abs().mean() / scale
+
+    return loss
+
+
 def generate_features(
     model: TimeGAN,
     scaler: FeatureScaler,
     *,
     windows: int,
     length: int,
+    seed: int | None = None,
 ) -> Tensor:
     """Samples TimeGAN and converts the output back to LOBSTER feature units."""
     model.eval()
     with torch.no_grad():
-        noise = torch.rand(windows, length, FEATURE_COUNT, device=scaler.minimum.device)
+        device = scaler.minimum.device
+        rng = None if seed is None else torch.Generator(device=device).manual_seed(seed)
+        noise = torch.rand(windows, length, FEATURE_COUNT, device=device, generator=rng)
         return scaler.inverse_transform(model.generate(noise))
 
 
